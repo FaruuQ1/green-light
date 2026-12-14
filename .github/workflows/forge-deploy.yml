@@ -1,0 +1,296 @@
+name: Forge deploy
+
+# Manual only. Nothing runs on push, so uploading files never deploys by accident.
+# Auth: FORGE_EMAIL and FORGE_API_TOKEN repository secrets are read by the
+# Forge CLI from the environment (Atlassian's documented CI method), so no
+# `forge login` prompt is needed. Secrets are masked in logs by GitHub and
+# are never echoed by this workflow.
+"on":
+  workflow_dispatch:
+    inputs:
+      site:
+        description: Atlassian site to install on
+        required: true
+        default: your-site.atlassian.net
+      install_confluence:
+        description: Also install on Confluence (Jira always installs first)
+        type: boolean
+        required: true
+        default: true
+      install_demo_site:
+        description: Also provision and install on Forge demo site with enterprise Rovo, for Rovo MCP Graph proof (development only)
+        type: boolean
+        required: true
+        default: false
+      environment:
+        description: Forge environment to deploy. Production is required before Developer Console sharing can generate the judge installation link
+        type: choice
+        required: true
+        default: development
+        options:
+          - development
+          - production
+      install_on_site:
+        description: Install this environment on the site above after deploy. Turn off for a production deploy made only to enable sharing
+        type: boolean
+        required: true
+        default: true
+
+# Needed only so the workflow can commit registered-app-id.txt back after the
+# first `forge register`, so later runs reuse the same app instead of
+# registering a new one every time.
+permissions:
+  contents: write
+
+concurrency:
+  group: forge-deploy
+  cancel-in-progress: false
+
+env:
+  FORGE_EMAIL: ${{ secrets.FORGE_EMAIL }}
+  FORGE_API_TOKEN: ${{ secrets.FORGE_API_TOKEN }}
+  SITE: ${{ inputs.site }}
+  ENVIRONMENT: ${{ inputs.environment }}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Prepare app source
+        # Works two ways: app files uploaded at the repository root, or a
+        # single green-light-source.zip uploaded from a phone.
+        run: |
+          if [ ! -f manifest.yml ] && [ -f green-light-source.zip ]; then
+            echo "No manifest.yml at root, extracting green-light-source.zip"
+            unzip -o green-light-source.zip
+          fi
+          if [ ! -f manifest.yml ]; then
+            echo "::error::manifest.yml not found. Upload the app contents at the repository root, or upload green-light-source.zip."
+            exit 1
+          fi
+          ls -la
+
+      - name: Check secrets exist (values are never printed)
+        run: |
+          if [ -z "$FORGE_EMAIL" ]; then
+            echo "::error::FORGE_EMAIL secret is missing. Add it in Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+          if [ -z "$FORGE_API_TOKEN" ]; then
+            echo "::error::FORGE_API_TOKEN secret is missing. Add it in Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+          echo "Both secrets are present."
+
+      - name: Set up Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install dependencies and run local checks
+        run: |
+          npm ci
+          npm test
+          npm run lint
+          npm run build
+
+      - name: Install Forge CLI 16.1.0 and verify login from secrets
+        run: |
+          npm install -g @forge/cli@16.1.0
+          forge --version
+          forge settings set usage-analytics false
+          forge whoami --non-interactive
+
+      - name: Register app if manifest still has the placeholder id
+        run: |
+          PLACEHOLDER="ari:cloud:ecosystem::app/00000000-0000-4000-8000-000000000000"
+          if grep -q "$PLACEHOLDER" manifest.yml; then
+            if [ -f registered-app-id.txt ]; then
+              APP_ID="$(cat registered-app-id.txt)"
+              echo "Reusing previously registered app id from registered-app-id.txt"
+              sed -i "s|$PLACEHOLDER|$APP_ID|" manifest.yml
+            else
+              echo "Placeholder id found, finding or creating the Faruq Green Light Developer Space"
+              SPACE_NAME="Faruq Green Light"
+              parse_space_id() {
+                python3 -c '
+          import json, sys
+          name = sys.argv[1]
+          text = sys.stdin.read()
+          decoder = json.JSONDecoder()
+          spaces = []
+          for index, char in enumerate(text):
+              if char not in "[{":
+                  continue
+              try:
+                  value, _ = decoder.raw_decode(text[index:])
+              except json.JSONDecodeError:
+                  continue
+              if isinstance(value, list):
+                  spaces.extend(item for item in value if isinstance(item, dict))
+              elif isinstance(value, dict):
+                  spaces.append(value)
+          for space in spaces:
+              if space.get("name") == name and space.get("id"):
+                  print(space["id"])
+                  break
+          ' "$SPACE_NAME"
+              }
+              if ! LIST_OUTPUT="$(forge developer-spaces list --json --non-interactive)"; then
+                echo "::error::Could not list Developer Spaces."
+                exit 1
+              fi
+              SPACE_ID="$(printf '%s' "$LIST_OUTPUT" | parse_space_id)"
+              if [ -z "$SPACE_ID" ]; then
+                echo "Developer Space not found, creating Faruq Green Light"
+                if ! CREATE_OUTPUT="$(forge developer-spaces create "Faruq Green Light" --json --non-interactive)"; then
+                  echo "::error::Could not create the Faruq Green Light Developer Space."
+                  exit 1
+                fi
+                SPACE_ID="$(printf '%s' "$CREATE_OUTPUT" | parse_space_id)"
+              else
+                echo "Reusing existing Faruq Green Light Developer Space"
+              fi
+              if ! printf '%s' "$SPACE_ID" | grep -Eq '^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$'; then
+                echo "::error::Developer Space id was missing or invalid in the Forge CLI JSON output."
+                exit 1
+              fi
+              echo "Developer Space id: $SPACE_ID" >> "$GITHUB_STEP_SUMMARY"
+              forge register "Green Light" --developer-space-id "$SPACE_ID" --accept-terms --non-interactive
+            fi
+          else
+            echo "Manifest already has a real app id, skipping register"
+          fi
+          APP_ID="$(grep -o 'ari:cloud:ecosystem::app/[A-Za-z0-9-]*' manifest.yml | head -1)"
+          if [ -z "$APP_ID" ] || [ "$APP_ID" = "$PLACEHOLDER" ]; then
+            echo "::error::App id is still the placeholder after register."
+            exit 1
+          fi
+          echo "$APP_ID" > registered-app-id.txt
+          echo "App id: $APP_ID" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Commit registered app id back to the repository
+        run: |
+          if [ -n "$(git status --porcelain registered-app-id.txt)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add registered-app-id.txt
+            git commit -m "Record registered Forge app id"
+            git push
+          else
+            echo "registered-app-id.txt unchanged, nothing to commit"
+          fi
+
+      - name: Guard judge installation link route
+        env:
+          INSTALL_DEMO_SITE: ${{ inputs.install_demo_site }}
+        run: |
+          # Marketplace trap guard. Official Forge docs: an app with a
+          # license in the manifest, or submitted for Marketplace listing,
+          # can no longer be shared by installation link. This app record
+          # is the judge installation link record, so it stays unlicensed.
+          # Any Marketplace listing must use a separate app record.
+          if grep -Eq '^[[:space:]]*licensing:' manifest.yml && grep -Eq '^[[:space:]]*enabled:[[:space:]]*true' manifest.yml; then
+            echo "::error::manifest.yml enables licensing. That kills the judge installation link for this app record. Remove licensing here and use a separate app record for Marketplace."
+            exit 1
+          fi
+          if [ "$ENVIRONMENT" = "production" ] && [ "$INSTALL_DEMO_SITE" = "true" ]; then
+            echo "::error::install_demo_site is development only. Run production for sharing, or development with the demo site for Rovo proof, not both in one run."
+            exit 1
+          fi
+          echo "Environment: $ENVIRONMENT"
+          echo "No licensing in manifest, judge installation link route stays open."
+
+      - name: Forge lint
+        run: forge lint --non-interactive
+
+      - name: Clean packaging artefacts
+        run: |
+          rm -f green-light-source.zip
+          rm -rf dist mock docs test
+          rm -f deploy-windows.ps1
+          ls -la
+
+      - name: Deploy to chosen environment
+        run: |
+          echo "Deploying to $ENVIRONMENT"
+          forge deploy -e "$ENVIRONMENT" --non-interactive
+
+      - name: Install on Jira, then Confluence
+        if: ${{ inputs.install_on_site }}
+        env:
+          INSTALL_CONFLUENCE: ${{ inputs.install_confluence }}
+        run: |
+          install_product() {
+            product="$1"
+            echo "Installing $ENVIRONMENT on $product at $SITE"
+            if forge install -e "$ENVIRONMENT" --site "$SITE" --product "$product" --confirm-scopes --non-interactive; then
+              echo "$product install done"
+            else
+              echo "Plain install failed (app may already be installed), trying upgrade"
+              forge install -e "$ENVIRONMENT" --site "$SITE" --product "$product" --confirm-scopes --upgrade --non-interactive
+              echo "$product upgrade done"
+            fi
+          }
+          # Jira first: the Teamwork Graph connector must install in Jira.
+          install_product Jira
+          if [ "$INSTALL_CONFLUENCE" = "true" ]; then
+            install_product Confluence
+          else
+            echo "Confluence install skipped by input"
+          fi
+
+      - name: Install on Forge demo site for Rovo proof
+        if: ${{ inputs.install_demo_site }}
+        run: |
+          # Demo sites ship enterprise Jira, Confluence and Rovo. The free
+          # developer site may show no Rovo Chat and no agents in admin.
+          forge site provision --non-interactive || true
+          forge install -e development --demo-site --product Jira --confirm-scopes --non-interactive || \
+            forge install -e development --demo-site --product Jira --confirm-scopes --upgrade --non-interactive
+          forge install -e development --demo-site --product Confluence --confirm-scopes --non-interactive || \
+            forge install -e development --demo-site --product Confluence --confirm-scopes --upgrade --non-interactive
+          echo "Demo site install done. Open the demo site, Chat, Browse Agents, enable Green Light Records Checklist." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: List installations
+        run: forge install list -e "$ENVIRONMENT" --non-interactive
+
+      - name: Distribution sharing next steps
+        # There is no Forge CLI command that sets distribution status or
+        # generates the installation link. Official route: deploy to
+        # production, then Developer Console, Distribution, Sharing.
+        run: |
+          {
+            echo "## Green Light $ENVIRONMENT deploy done"
+            echo ""
+            if [ "$ENVIRONMENT" = "production" ]; then
+              echo "Production deploy is the first step for the judge installation link."
+              echo "Next, in the Developer Console (browser, app owner account):"
+              echo "1. Open Green Light, select Distribution in the left menu."
+              echo "2. Under Distribution controls, select Edit."
+              echo "3. Select Sharing, not Sharing within organization. Judges are outside your organization."
+              echo "4. Fill in the app details and select Save changes."
+              echo "5. Select Jira and Confluence as the Atlassian apps to install onto, and tell judges to install on both."
+              echo "6. Copy the installation link. That link goes in the Devpost submission."
+              echo "7. Test the link on a clean site where Green Light was never installed, as site admin, before submitting."
+              echo ""
+              echo "Marketplace trap: do not submit this app record for Marketplace listing and do not add licensing to this manifest. Either one kills installation link sharing for this record. Marketplace bonus work uses a separate app record."
+            else
+              echo "Development deploy done. Sharing and the judge installation link need a production deploy."
+              echo "Run this workflow again with environment production when ready to generate the link."
+              echo "Do not submit this app record to Marketplace. That kills installation link sharing. Separate app record for Marketplace."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          forge console --non-interactive || echo "Developer Console link not printed by CLI, open developer.atlassian.com and choose Green Light."
+
+      - name: Upload manifest with real app id
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: manifest-after-register
+          path: manifest.yml
+          if-no-files-found: ignore

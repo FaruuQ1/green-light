@@ -1,0 +1,25 @@
+{
+  "name": "green-light",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test",
+    "lint": "node --check src/index.js && node --check src/core/rules.js && node --check src/core/data.js && node --check src/core/integrations.js && node --check src/services/atlassian.js",
+    "mock": "node mock/render.mjs",
+    "build": "esbuild src/frontend/index.jsx --bundle --platform=browser --format=esm --external:@forge/react --external:@forge/bridge --external:react --outfile=dist/frontend.js && esbuild src/index.js --bundle --platform=node --format=esm --external:@forge/resolver --external:@forge/kvs --external:@forge/teamwork-graph --external:@forge/api --outfile=dist/backend.js",
+    "screens": "node mock/render_screens.mjs"
+  },
+  "dependencies": {
+    "@forge/api": "latest",
+    "@forge/bridge": "latest",
+    "@forge/kvs": "latest",
+    "@forge/react": "latest",
+    "@forge/resolver": "latest",
+    "@forge/teamwork-graph": "latest",
+    "react": "^18.3.1"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
+}
