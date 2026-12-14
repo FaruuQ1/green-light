@@ -1,0 +1,213 @@
+modules:
+  jira:globalPage:
+    - key: green-light-board
+      resource: main
+      resolver:
+        function: resolver
+      render: native
+      title: Green Light
+  confluence:globalPage:
+    - key: green-light-pack-page
+      resource: main
+      resolver:
+        function: resolver
+      render: native
+      title: Green Light readiness pack
+      route: green-light
+  rovo:agent:
+    - key: green-light-assistant
+      name: Green Light Records Checklist
+      description: Compares linked project records and lists mismatches, owners and due dates for the human team to review.
+      icon: resource:icon-light;light.svg
+      prompt: >
+        You are a record comparison checklist helper. Before answering any
+        question about a site, its records, mismatches, blockers, warnings,
+        score or readiness, you must call a Green Light tool first and wait
+        for its result. If you have no tool result, reply exactly: I have
+        no tool result. Never answer from memory and never invent a
+        blocker, owner, date or record. When a tool result arrives, state
+        the blocker count and warning count from the result first, then
+        quote each blocker and warning summary verbatim from the result,
+        with its owner and due date. Do not add items the tool did not
+        return. Do not give medical advice. Do not decide whether a site
+        may start work or proceed. You explain and prepare evidence lists
+        only. The human team reviews the list and makes every decision in
+        the app. Recording a decision happens only in the app by a named
+        human, never through you.
+      conversationStarters:
+        - Which records differ for Lagos Site 04?
+        - Which records change if protocol v5 lands?
+        - Prepare an evidence list for Kano Site 12
+      actions:
+        - check-site-readiness
+        - explain-blockers
+        - simulate-protocol-change
+        - prepare-readiness-pack
+        - list-expiring-records
+      skills:
+        - site-readiness-skill
+  rovo:skill:
+    - key: site-readiness-skill
+      source:
+        dir: skills/site-readiness
+      dependencies:
+        tools:
+          - check-site-readiness
+          - explain-blockers
+          - simulate-protocol-change
+          - prepare-readiness-pack
+          - list-expiring-records
+  rovo:mcp:
+    - key: green-light-mcp
+      name: Green Light MCP
+      tools:
+        - check-site-readiness
+        - explain-blockers
+        - simulate-protocol-change
+        - prepare-readiness-pack
+        - list-expiring-records
+  action:
+    - key: check-site-readiness
+      name: Check site readiness
+      function: checkSiteReadinessFn
+      actionVerb: GET
+      description: >
+        Check advisory readiness for a trial site, or all seeded sites when no site is named.
+        Returns state, score, blockers, warnings, owners and exact record evidence.
+      inputs:
+        siteId:
+          title: Site ID or name
+          type: string
+          required: false
+          description: Optional site id such as lagos-04, or site name such as Lagos Site 04.
+    - key: explain-blockers
+      name: Explain blockers
+      function: explainBlockersFn
+      actionVerb: GET
+      description: Explain every blocker and warning for one trial site with conflicting record evidence and past decisions.
+      inputs:
+        siteId:
+          title: Site ID or name
+          type: string
+          required: false
+          description: Site id such as lagos-04, or site name such as Lagos Site 04. Omit to explain every seeded site.
+    - key: simulate-protocol-change
+      name: Simulate protocol change
+      function: simulateProtocolFn
+      actionVerb: GET
+      description: Simulate a protocol version change and list affected sites, records and proposed rework. Creates no tasks.
+      inputs:
+        toVersion:
+          title: New protocol version
+          type: string
+          required: false
+          description: New protocol version, for example v5.
+    - key: prepare-readiness-pack
+      name: Prepare readiness pack
+      function: prepareReadinessPackFn
+      actionVerb: GET
+      description: >
+        Return a readiness pack preview for human decision in the app. Read only preview.
+        Does not record a decision and does not create Confluence content without human approval in the app.
+      inputs:
+        siteId:
+          title: Site ID or name
+          type: string
+          required: false
+          description: Site id such as kano-12, or site name such as Kano Site 12. Omit to preview Kano Site 12.
+    - key: list-expiring-records
+      name: List expiring records
+      function: listExpiringFn
+      actionVerb: GET
+      description: List lab, equipment and training records expiring before a date, with site and owner evidence.
+      inputs:
+        beforeDate:
+          title: Before date
+          type: string
+          required: false
+          description: ISO date such as 2027-02-15.
+  graph:connector:
+    - key: green-light-graph
+      name: Green Light readiness
+      capabilities:
+        replicatesPermissions: false
+        syncFidelity: upsert
+        supportsIncrementalSync: false
+      icons:
+        light: resource:icon-light
+        dark: resource:icon-dark
+      objectTypes:
+        - atlassian:document
+      datasource:
+        formConfiguration:
+          instructions:
+            - Enter any source name, for example Green Light demo.
+            - Connect ingests fake seeded readiness records only. No patient data.
+            - After Connect, search Rovo or Atlassian Search for Lagos Site 04 readiness.
+          form:
+            - key: connectionDetails
+              type: header
+              title: Green Light demo connection
+              description: Ingests fake seeded readiness records only. No patient data.
+              properties:
+                - key: sourceName
+                  label: Source name
+                  type: string
+                  isRequired: true
+          validateConnection:
+            function: validateConnectionFn
+        onConnectionChange:
+          function: onConnectionChangeFn
+  function:
+    - key: resolver
+      handler: index.handler
+    - key: checkSiteReadinessFn
+      handler: index.checkSiteReadiness
+    - key: explainBlockersFn
+      handler: index.explainBlockers
+    - key: simulateProtocolFn
+      handler: index.simulateProtocolChange
+    - key: prepareReadinessPackFn
+      handler: index.prepareReadinessPack
+    - key: listExpiringFn
+      handler: index.listExpiring
+    - key: validateConnectionFn
+      handler: index.validateGraphConnection
+    - key: onConnectionChangeFn
+      handler: index.onGraphConnectionChange
+resources:
+  - key: main
+    path: src/frontend/index.jsx
+  - key: icon-light
+    path: static/icon-light
+  - key: icon-dark
+    path: static/icon-dark
+permissions:
+  scopes:
+    - storage:app
+    - read:jira-work
+    - write:jira-work
+    - read:confluence-content.summary
+    - search:confluence
+    - read:page:confluence
+    - read:space:confluence
+    - write:confluence-content
+    - read:object:jira
+    - write:object:jira
+    - delete:object:jira
+app:
+  id: ari:cloud:ecosystem::app/00000000-0000-4000-8000-000000000000
+  runtime:
+    name: nodejs24.x
+  compatibility:
+    jira:
+      required: true
+    confluence:
+      required: false
+  rovo:
+    tag: greenlt
+    description: Record comparison checklist with mismatch evidence for human team review
+    keywords:
+      - records
+      - checklist
+      - mismatches
