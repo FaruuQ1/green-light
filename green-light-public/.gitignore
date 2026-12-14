@@ -1,8 +1,0 @@
-node_modules/
-dist/
-.env
-*.env
-token.txt
-registered-app-id.txt
-install-link.txt
-.DS_Store
